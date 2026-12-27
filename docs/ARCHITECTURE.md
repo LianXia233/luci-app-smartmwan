@@ -193,7 +193,7 @@ permission/unsupported/timeout/no_route/io/json`），前端据此区分「可�
 | 25 | `smartmwan.setPrimary` | 写 | 设置主线路；拒绝不存在的、已停用的、以及已排在 `backup_order` 里的线路 |
 | 26 | `smartmwan.setBackupOrder` | 写 | 设置备用顺序（越靠前越优先）；拒绝空表、重复项、未知线路与主线路 |
 | 27 | `smartmwan.setAlgorithm` | 写 | 设置均衡算法；`weighted_ecmp` 能力可能不足，响应带 `hint` 说明会降级 |
-| 28 | `smartmwan.failback` | 写 | 手动回切（**即时动作**）：主线路此刻够格才切，不够格如实返回 `switched=false`，**不留**将来生效的指令 |
+| 28 | `smartmwan.failback` | 写 | 一次性立即回切（`switch_once`）：主线路此刻够格且不在持久强制中时切一次，**不写持久 `forced`**；失败整体回滚调度器状态；已在主线路返回 `already_active` |
 | 29 | `smartmwan.diagnostics` | 读 | 聚合只读诊断（版本/uptime/校验/能力降级/线路/conntrack/DNS/最近回执/近期告警）；**零副作用** |
 
 > 24–28 是「便捷形态」：数据模型与事务原本就支持这些设置，这里补的是
@@ -204,7 +204,9 @@ permission/unsupported/timeout/no_route/io/json`），前端据此区分「可�
 > 因此「只保存未应用」的改动绝不会被 200ms 周期 tick 或自动负载均衡顺带提交进内核。
 > 此外 RPC 接收端超时断开后（`oneshot` `is_closed()`），`cycle` 在写内核前取消提交，杜绝「RPC 已报超时、稍后内核仍被改写」。
 > `failback` 与 `forceWan` 的区别必须分清：`forceWan` 表达**持久意志**
-> （目标暂不可用也保留指令，恢复后立即生效），回切是**即时动作**。
+> （写入 `Machine.forced`，目标暂不可用也保留指令，恢复后立即生效，直到 `releaseForced`），
+> `failback` 是一次性动作（`Machine.switch_once` 只写 `once`，下一轮 `decide` 消费即清，
+> 事务失败时连同 `active`/`last_switch_ms`/`buckets` 从 `StateSnapshot` 整体回滚）。
 
 并发：`transaction::Coordinator` 内部一把 `AsyncMutex` 串行化全部 `plan`/`submit`/`reclaim`（M6 已实现，
 `is_busy()` 供 RPC 即时回答）；读方法不取写锁，但读 `Scheduler` 状态用短临界区快照，避免「读到半更新的状态」。

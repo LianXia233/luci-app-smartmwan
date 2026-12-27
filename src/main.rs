@@ -685,6 +685,8 @@ struct Daemon {
     last_probe_ms: u64,
     /// 上次 conntrack 全表扫描时刻（与流量采样节流解耦，避免默认 1s 扫全表）。
     last_conntrack_ms: u64,
+    /// 是否已成功完成至少一轮 conntrack 快照更新（供连接型动态算法判断连接采样可信）。
+    ct_measured: bool,
     /// 上次采样游戏规则命中数的时刻（unix 毫秒）；0 = 还没采样过。
     last_hits_ms: u64,
     /// 退避截止时刻（unix 毫秒）：0 = 不在退避期。只影响周期路径，
@@ -800,6 +802,7 @@ impl Daemon {
             gen: 0,
             last_probe_ms: 0,
             last_conntrack_ms: 0,
+            ct_measured: false,
             last_hits_ms: 0,
             next_retry_ms: 0,
         })
@@ -973,19 +976,37 @@ impl Daemon {
                 };
                 let _ = tx.send(rec);
             }
-            Command::Force { wan, back } => {
+            Command::Force { wan, once, back } => {
                 if back.is_closed() {
                     return;
                 }
-                let prev_forced = {
+                let prev_sched = {
                     let mut g = self.st.scheduler.lock().unwrap_or_else(|p| p.into_inner());
-                    let prev = g.forced().map(str::to_string);
-                    match wan.as_deref() {
-                        Some(target) => g.force(target),
-                        None => g.release_forced(),
+                    let prev = g.snapshot_state();
+                    if once {
+                        if let Some(target) = wan.as_deref() {
+                            g.switch_once(target);
+                        }
+                    } else {
+                        match wan.as_deref() {
+                            Some(target) => g.force(target),
+                            None => g.release_forced(),
+                        }
                     }
                     prev
                 };
+                let prev_outcome = self
+                    .st
+                    .outcome
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
+                let prev_decision = self
+                    .st
+                    .decision
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone();
                 let cfg = self.st.cfg_snapshot();
                 let now = logging::now_ms();
                 let interval = probe_interval_ms(&cfg);
@@ -1000,12 +1021,10 @@ impl Daemon {
                 }
                 .unwrap_or_else(|| self.cancelled_receipt());
                 if !rec.ok {
-                    // 下发失败/超时未执行：不能把 RPC 里残留的强制意志留给后续周期 tick。
                     let mut g = self.st.scheduler.lock().unwrap_or_else(|p| p.into_inner());
-                    match prev_forced {
-                        Some(prev) => g.force(&prev),
-                        None => g.release_forced(),
-                    }
+                    g.restore_state(prev_sched);
+                    *self.st.outcome.write().unwrap_or_else(|p| p.into_inner()) = prev_outcome;
+                    *self.st.decision.write().unwrap_or_else(|p| p.into_inner()) = prev_decision;
                     self.next_retry_ms = 0;
                 }
                 let _ = back.send(rec);
@@ -1038,6 +1057,24 @@ impl Daemon {
         }
 
         let previous = self.st.cfg_snapshot();
+        let prev_sched = self
+            .st
+            .scheduler
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .snapshot_state();
+        let prev_outcome = self
+            .st
+            .outcome
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let prev_decision = self
+            .st
+            .decision
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let need_probe = self.last_probe_ms == 0
             || config::fingerprint(&candidate) != config::fingerprint(&previous)
             || logging::now_ms().saturating_sub(self.last_probe_ms)
@@ -1054,6 +1091,12 @@ impl Daemon {
             .unwrap_or_else(|| self.cancelled_receipt());
         if !rec.ok {
             self.st.set_active_config((*previous).clone());
+            {
+                let mut g = self.st.scheduler.lock().unwrap_or_else(|p| p.into_inner());
+                g.restore_state(prev_sched);
+            }
+            *self.st.outcome.write().unwrap_or_else(|p| p.into_inner()) = prev_outcome;
+            *self.st.decision.write().unwrap_or_else(|p| p.into_inner()) = prev_decision;
             self.next_retry_ms = 0;
             // 探测缓存若是在候选上采的，恢复生效配置的观测快照，避免下一轮用错 resolved 集合。
             let cfg2 = (*previous).clone();
@@ -1182,6 +1225,7 @@ impl Daemon {
         if want_ct {
             self.last_conntrack_ms = sample_now;
             if let Ok(c) = conntrack::snapshot(PathBuf::from(CONNTRACK_PROC), sample_now).await {
+                self.ct_measured = true;
                 let limits = tokio::task::spawn_blocking(|| {
                     conntrack::read_limits(Path::new(NETFILTER_SYSCTL))
                 })
@@ -1239,6 +1283,7 @@ impl Daemon {
             Ok(outcome) => {
                 // 代际不在这里递增：递增时机见 `apply_decision`（只有完整事务才换代）。
                 let decision = Decision {
+                    algorithm: outcome.algorithm,
                     bucket_map: outcome.buckets.clone(),
                     picks,
                     failed_slots: outcome.failed_slots.clone(),
@@ -1284,13 +1329,9 @@ impl Daemon {
                 w.device.clone()
             };
             let (rx_b, tx_b) = delta.get(&dev).copied().unwrap_or((0, 0));
-            let rate = |bytes: u64| -> u64 {
-                bytes
-                    .saturating_mul(8000)
-                    .checked_div(window_ms)
-                    .map(|v| v / 1024)
-                    .unwrap_or(0)
-            };
+            // kbit/s（十进制）：bytes * 8 / (window_ms / 1000) / 1000 = bytes * 8 / window_ms。
+            let rate =
+                |bytes: u64| -> u64 { bytes.saturating_mul(8).checked_div(window_ms).unwrap_or(0) };
             let slot = slots.get(&w.name).copied().unwrap_or(0);
             let conns_now = if slot == 0 {
                 0
@@ -1313,6 +1354,7 @@ impl Daemon {
                     up_kbps: w.up_kbps,
                     conn_limit: cfg.global.max_connections_per_wan,
                     measured: window_ms > 0,
+                    conns_measured: self.ct_measured && conns.prev.is_some(),
                 },
             );
         }

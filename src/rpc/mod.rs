@@ -372,9 +372,11 @@ pub enum Command {
     /// 读取磁盘上已保存的配置，在候选配置上探测并提交事务；仅当事务成功
     /// 才把 `AppState::cfg`（内核生效配置）切到候选配置。
     Apply(oneshot::Sender<Receipt>),
-    /// 在主循环内设置或清除强制线路并跑一轮事务（`None` = 取消强制）。
+    /// 在主循环内设置/清除强制线路并跑一轮事务（`None` = 取消强制）。
+    /// `once = true` 时为一次性切换：只切换一次，不留下持久 forced 标记。
     Force {
         wan: Option<String>,
+        once: bool,
         back: oneshot::Sender<Receipt>,
     },
     /// 重新读盘并复位去抖状态（reload / SIGHUP）。
@@ -972,9 +974,38 @@ async fn h_get_balance(st: &AppState) -> Result<Value> {
             o.algorithm,
             o.share_permille(),
         ),
-        None => (Vec::new(), 0, 0, cfg.global.algorithm, Vec::new()),
+        None => (
+            Vec::new(),
+            0,
+            0,
+            cfg.global.algorithm.data_plane(),
+            Vec::new(),
+        ),
     };
     let total = usize::from(cfg.global.buckets.max(1));
+    let (reason, notes, all_dead, mode) = match &outcome {
+        Some(o) => (
+            o.reason.clone(),
+            o.notes.clone(),
+            o.all_dead,
+            o.mode.as_str(),
+        ),
+        None => (
+            "尚未完成首轮决策（等待探测采样与主循环第一轮提交）".to_string(),
+            Vec::new(),
+            false,
+            cfg.global.mode.as_str(),
+        ),
+    };
+    let receipt = read_lock(&st.receipt).clone();
+    let sched = st.scheduler.lock().unwrap_or_else(|p| p.into_inner());
+    let history: Vec<Value> = sched
+        .history()
+        .into_iter()
+        .rev()
+        .take(12)
+        .map(|(t, text)| json!({"at_ms": t, "text": text}))
+        .collect();
     Ok(json!({
         "algorithm": algorithm.as_str(),
         "configured_algorithm": cfg.global.algorithm.as_str(),
@@ -986,7 +1017,15 @@ async fn h_get_balance(st: &AppState) -> Result<Value> {
         "at_ms": at_ms,
         "rebalance_interval_ms": cfg.global.rebalance_interval_ms,
         "smoothing_permille": cfg.global.smoothing_permille,
+        "min_rebalance_advantage_permille": cfg.global.min_rebalance_advantage_permille,
         "hash_seed": cfg.global.hash_seed,
+        "mode": mode,
+        "reason": reason,
+        "notes": notes,
+        "all_dead": all_dead,
+        "applied_ok": receipt.as_ref().map(|r| r.ok).unwrap_or(false),
+        "last_error": receipt.as_ref().and_then(|r| r.error.clone()),
+        "history": history,
     }))
 }
 
@@ -994,12 +1033,39 @@ async fn h_get_failover(st: &AppState) -> Result<Value> {
     let cfg = st.cfg_snapshot();
     let outcome = read_lock(&st.outcome).clone();
     let now = logging::now_ms();
-    let order = cfg.failover_order();
+    let snap = read_lock(&st.snap).clone();
     let (active, standby, waiting) = match &outcome {
         Some(o) => (o.active.clone(), o.standby.clone(), o.waiting.clone()),
         None => (None, Vec::new(), None),
     };
     let sched = st.scheduler.lock().unwrap_or_else(|p| p.into_inner());
+    // 与调度器 `failover::order` 同一来源：旧版 UI 用 `cfg.failover_order()`、决策用
+    // `failover::order`，priority 与 primary_role 行为不一致，用户看到的主备顺序就是假的。
+    let order = sched
+        .failover_order(&cfg, &snap)
+        .unwrap_or_else(|_| cfg.failover_order());
+    let (reason, notes, all_dead, mode) = match &outcome {
+        Some(o) => (
+            o.reason.clone(),
+            o.notes.clone(),
+            o.all_dead,
+            o.mode.as_str(),
+        ),
+        None => (
+            "尚未完成首轮决策".to_string(),
+            Vec::new(),
+            false,
+            cfg.global.mode.as_str(),
+        ),
+    };
+    let history: Vec<Value> = sched
+        .history()
+        .into_iter()
+        .rev()
+        .take(12)
+        .map(|(t, text)| json!({"at_ms": t, "text": text}))
+        .collect();
+    let receipt = read_lock(&st.receipt).clone();
     Ok(json!({
         "order": order,
         "active": active,
@@ -1013,6 +1079,14 @@ async fn h_get_failover(st: &AppState) -> Result<Value> {
         "failback_success_threshold": cfg.global.failback_success_threshold,
         "min_switch_interval_ms": cfg.global.min_switch_interval_ms,
         "now_ms": now,
+        "mode": mode,
+        "game_policy": cfg.global.game_policy.as_str(),
+        "reason": reason,
+        "notes": notes,
+        "all_dead": all_dead,
+        "applied_ok": receipt.as_ref().map(|r| r.ok).unwrap_or(false),
+        "last_error": receipt.as_ref().and_then(|r| r.error.clone()),
+        "history": history,
     }))
 }
 
@@ -1433,6 +1507,16 @@ async fn h_force_wan(st: &AppState, params: &Value) -> Result<Value> {
     if !w.enabled {
         return Err(Error::Validate(format!("线路 {wan} 已停用，不能强制")));
     }
+    if w.role == crate::config::schema::WanRole::Monitor {
+        return Err(Error::Validate(format!(
+            "线路 {wan} 是仅观察（monitor）角色，永不承载普通流量，不能强制指定"
+        )));
+    }
+    if w.maintenance {
+        return Err(Error::Validate(format!(
+            "线路 {wan} 正处于维护模式（不参与分流），请先退出维护模式"
+        )));
+    }
     if cfg.global.mode != crate::config::schema::Mode::Failover {
         return Err(Error::Validate(
             "强制切换只在主备（failover）模式下有意义；均衡模式请改用算法与权重".into(),
@@ -1443,12 +1527,12 @@ async fn h_force_wan(st: &AppState, params: &Value) -> Result<Value> {
             "该操作会把全部普通流量切到指定线路，需要 confirm=true 二次确认".into(),
         ));
     }
-    force_via_loop(st, Some(wan.to_string()), "forceWan").await
+    force_via_loop(st, Some(wan.to_string()), "forceWan", false).await
 }
 
 /// 取消强制，回到自动决策。
 async fn h_release_forced(st: &AppState) -> Result<Value> {
-    force_via_loop(st, None, "releaseForced").await
+    force_via_loop(st, None, "releaseForced", false).await
 }
 
 /// 线路维护模式开关。维护中的线路不参与探测与分流，配置落盘（重启后仍生效）。
@@ -1646,6 +1730,18 @@ async fn h_switch_mode(st: &AppState, params: &Value, caller: Caller) -> Result<
 /// 设置主线路（主备模式的「主」）。
 async fn h_set_primary(st: &AppState, params: &Value, caller: Caller) -> Result<Value> {
     let wan = param_str(params, "wan")?.to_string();
+    // 允许传空字符串清除显式主线路：回到「primary 角色 → priority → 名称」自动主备顺序。
+    if wan.is_empty() {
+        return mutate_global(st, caller, "setPrimary", move |g| {
+            if g.primary.is_empty() {
+                return Ok(None);
+            }
+            let old = g.primary.clone();
+            g.primary = String::new();
+            Ok(Some(format!("primary: {old} → （自动按角色/优先级排序）")))
+        })
+        .await;
+    }
     {
         let cfg = st.saved_cfg_snapshot();
         let w = cfg
@@ -1654,6 +1750,11 @@ async fn h_set_primary(st: &AppState, params: &Value, caller: Caller) -> Result<
         if !w.enabled {
             return Err(Error::Validate(format!(
                 "线路 {wan} 已停用，不能设为主线路"
+            )));
+        }
+        if w.role == crate::config::schema::WanRole::Monitor {
+            return Err(Error::Validate(format!(
+                "线路 {wan} 是仅观察（monitor）角色，不能设为主线路"
             )));
         }
         // 与 validate.rs 的同一条规则保持一致：主线路不得同时排在备用列表里。
@@ -1693,8 +1794,14 @@ async fn h_set_backup_order(st: &AppState, params: &Value, caller: Caller) -> Re
     {
         let cfg = st.saved_cfg_snapshot();
         for (i, n) in order.iter().enumerate() {
-            if cfg.wan(n).is_none() {
-                return Err(Error::Validate(format!("order[{i}] 的线路 {n} 不存在")));
+            match cfg.wan(n) {
+                None => return Err(Error::Validate(format!("order[{i}] 的线路 {n} 不存在"))),
+                Some(w) if w.role == crate::config::schema::WanRole::Monitor => {
+                    return Err(Error::Validate(format!(
+                        "order[{i}] 的 {n} 是仅观察（monitor）角色，不参与主备接管"
+                    )));
+                }
+                _ => {}
             }
             if *n == cfg.global.primary {
                 return Err(Error::Validate(format!(
@@ -1733,7 +1840,7 @@ async fn h_set_algorithm(st: &AppState, params: &Value, caller: Caller) -> Resul
     // 诚实提示：加权 ECMP 依赖内核能力，能力不足时事务会走降级路径。
     // 真正生效的算法以 getBalance.algorithm 为准，这里不能宣称「已设为 ECMP」。
     let hint = if alg == config::schema::Algorithm::WeightedEcmp {
-        "weighted_ecmp 需内核 MULTIPATH 与 ip-full 支持；能力不足时会在下发时降级，实际生效算法以 getBalance.algorithm 为准"
+        "weighted_ecmp 的独立内核多路径下发尚未实现：保存后会自动降级为加权哈希（weighted_hash）下发桶规则，实际生效算法见 getBalance.algorithm"
     } else {
         ""
     };
@@ -1779,7 +1886,7 @@ async fn h_failback(st: &AppState) -> Result<Value> {
     // 判定「此刻够不够格当活动线路」用的是调度器的同一套判据，不在 RPC 里另写一份：
     // 两套判据迟早会给出不同答案，那时界面与内核会各说各话。
     let snap = read_lock(&st.snap).clone();
-    let (usable, reason, active_now) = {
+    let (usable, reason, active_now, forced_now) = {
         let sched = st.scheduler.lock().unwrap_or_else(|p| p.into_inner());
         let lines = sched.line_states(&cfg, &snap, logging::now_ms())?;
         let line = lines.iter().find(|l| l.name == primary);
@@ -1787,30 +1894,53 @@ async fn h_failback(st: &AppState) -> Result<Value> {
             line.map(|l| l.usable_as_active()).unwrap_or(false),
             line.and_then(|l| l.unusable_reason()),
             sched.active().map(str::to_string),
+            sched.forced().map(str::to_string),
         )
     };
+    if active_now.as_deref() == Some(primary.as_str()) {
+        return Ok(json!({
+            "switched": false,
+            "already_active": true,
+            "active": active_now,
+            "primary": primary,
+            "reason": "当前活动线路已经是主线路，无需回切",
+            "note": "未触发事务下发",
+        }));
+    }
+    if let Some(f) = forced_now {
+        return Err(Error::Validate(format!(
+            "当前正处于强制指定出口模式（forced={f}）：请先点击「取消强制，回到自动决策」再执行立即回切"
+        )));
+    }
     if !usable {
         return Ok(json!({
             "switched": false,
+            "already_active": false,
             "active": active_now,
             "primary": primary,
             "reason": reason.unwrap_or_else(|| "主线路当前不可用作活动线路".to_string()),
             "note": "回切是即时动作：主线路不够格就不切换，也不会留下一条将来悄悄生效的指令",
         }));
     }
-    // 够格：把主线路设为强制目标（在主循环内原子完成，失败或超时自动还原旧强制态）。
-    // 强制只是「优先」，不影响后续故障切换（主线路再次不可用时仍会按自动顺序往下选）。
-    let receipt = force_via_loop(st, Some(primary.clone()), "failback").await?;
+    // 够格：下发一次性切换指令（不写持久 forced，消费一次即失效；失败/超时由主循环整体回滚状态）。
+    let receipt = force_via_loop(st, Some(primary.clone()), "failback", true).await?;
+    let receipt_ok = receipt.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
     let active_after = {
         let sched = st.scheduler.lock().unwrap_or_else(|p| p.into_inner());
         sched.active().map(str::to_string)
     };
+    let switched = receipt_ok && active_after.as_deref() == Some(primary.as_str());
     Ok(json!({
-        "switched": active_after.as_deref() == Some(primary.as_str()),
+        "switched": switched,
+        "already_active": false,
         "active": active_after,
         "primary": primary,
         "receipt": receipt,
-        "note": "已请求回切；若 switched=false 请读 receipt 的 issues 与 notes（例如最小切换间隔未满足）",
+        "note": if switched {
+            "已一次性切回主线路，不保留持久强制标记：后续主线路故障仍会按主备顺序自动切出"
+        } else {
+            "回切事务未成功完成，调度器状态已回滚；请查看 receipt.error 与 receipt.issues"
+        },
     }))
 }
 
@@ -1906,10 +2036,14 @@ async fn apply_via_loop(st: &AppState, op: &str) -> Result<Value> {
 }
 
 /// 在主循环内设置/释放强制线路，避免 RPC 线程直接改调度器造成失败后指令残留。
-async fn force_via_loop(st: &AppState, wan: Option<String>, op: &str) -> Result<Value> {
+async fn force_via_loop(st: &AppState, wan: Option<String>, op: &str, once: bool) -> Result<Value> {
     let (tx, rx) = oneshot::channel();
     st.ctl
-        .send(Command::Force { wan, back: tx })
+        .send(Command::Force {
+            wan,
+            once,
+            back: tx,
+        })
         .map_err(|_| Error::Io(std::io::Error::other("守护主循环未运行")))?;
     let receipt = tokio::time::timeout(COMMAND_TIMEOUT, rx)
         .await
@@ -2588,6 +2722,80 @@ mod tests {
         let env = call(&st, "smartmwan.failback", json!({})).await;
         assert!(!env.ok);
         assert!(env.error.unwrap().message.contains("主备"));
+    }
+
+    #[tokio::test]
+    async fn monitor_lines_are_rejected_from_primary_backup_and_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, mut rx) = testable::test_state(dir.path());
+        seed(&st, two_wan_cfg());
+        let mut cfg = (*st.saved_cfg_snapshot()).clone();
+        cfg.wans[1].role = crate::config::schema::WanRole::Monitor;
+        cfg.global.primary = "wan1".into();
+        seed(&st, cfg);
+
+        let env = call(&st, "smartmwan.setPrimary", json!({ "wan": "wan2" })).await;
+        assert!(!env.ok, "monitor 不能设为 primary");
+        assert!(env.error.unwrap().message.contains("仅观察"));
+
+        let env = call(
+            &st,
+            "smartmwan.setBackupOrder",
+            json!({ "order": ["wan2"] }),
+        )
+        .await;
+        assert!(!env.ok, "monitor 不能进 backup_order");
+        assert!(env.error.unwrap().message.contains("仅观察"));
+
+        let mut cfg2 = (*st.cfg_snapshot()).clone();
+        cfg2.global.mode = crate::config::schema::Mode::Failover;
+        cfg2.global.primary = "wan1".into();
+        seed(&st, cfg2);
+        let env = call(
+            &st,
+            "smartmwan.forceWan",
+            json!({ "wan": "wan2", "confirm": true }),
+        )
+        .await;
+        assert!(!env.ok, "monitor 不能被强制指定");
+        assert!(env.error.unwrap().message.contains("仅观察"));
+        assert!(
+            rx.try_recv().is_err(),
+            "预检拒绝的请求绝不能向主循环发送切换指令"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_failover_and_balance_expose_explainable_fields_and_consistent_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _rx) = testable::test_state(dir.path());
+        let mut cfg = two_wan_cfg();
+        cfg.global.mode = crate::config::schema::Mode::Failover;
+        cfg.global.primary = String::new();
+        cfg.global.backup_order = vec![];
+        cfg.wans[0].priority = 200;
+        cfg.wans[1].priority = 50;
+        seed(&st, cfg);
+        let env = call(&st, "smartmwan.getFailover", json!({})).await;
+        assert!(env.ok);
+        let d = env.data.unwrap();
+        assert_eq!(d["order"][0], json!("wan2"), "priority 数值小的应排在首位");
+        assert_eq!(d["mode"], json!("failover"));
+        assert!(d.get("reason").is_some());
+        assert!(d.get("notes").is_some());
+        assert!(d.get("all_dead").is_some());
+        assert!(d.get("applied_ok").is_some());
+        assert!(d.get("history").unwrap().is_array());
+        assert_eq!(d["game_policy"], json!("follow"));
+
+        let env = call(&st, "smartmwan.getBalance", json!({})).await;
+        assert!(env.ok);
+        let b = env.data.unwrap();
+        assert!(b.get("reason").is_some());
+        assert!(b.get("notes").is_some());
+        assert!(b.get("all_dead").is_some());
+        assert!(b["history"].is_array());
+        assert_eq!(b["min_rebalance_advantage_permille"], json!(150));
     }
 
     #[tokio::test]
