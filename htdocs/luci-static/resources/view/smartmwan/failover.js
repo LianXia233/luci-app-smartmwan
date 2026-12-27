@@ -315,13 +315,19 @@ return view.extend({
 	setPrimary: function(wan) {
 		var self = this;
 		call('setPrimary', { wan: '' })({ wan: wan }).then(function(env) {
-			/* 便捷设置回执形如 {change, changed, receipt}：changed 才是落盘标志。 */
-			if (env && env.ok && env.data && (env.data.changed || env.data.saved)) {
-				smartmwan.notify(E('p', [ '主线路已设为 ' + wan ]), 'info');
+			/* 便捷设置返回 {changed, saved, applied, change, receipt}：
+			 * 已写盘不等于已下发，receipt.ok=false 时按未成功提示。 */
+			var d = env && env.data;
+			var txFailed = d && (d.applied === false || (d.receipt && d.receipt.ok === false));
+			if (env && env.ok && d && (d.changed || d.saved) && !txFailed) {
+				smartmwan.notify(E('p', [ '主线路已设为 ' + wan ]), 'success');
+			} else if (env && env.ok && d && !d.changed && !d.saved && !txFailed) {
+				smartmwan.notify(E('p', [ d.note || '主线路未变化' ]), 'info');
 			} else {
 				smartmwan.notify(E('p', [
-					'设置失败：' + ((env && env.error && env.error.message) || (env && env.data && env.data.change) || '未变更')
-				]), 'error');
+					'设置未完全生效（配置已写盘）：' + ((d && d.receipt && (d.receipt.error || d.receipt.summary)) ||
+						(env && env.error && env.error.message) || '事务未提交')
+				]), txFailed ? 'warning' : 'error');
 			}
 			smartmwan.refresh(self, ROOT);
 		}).catch(function(e) {
@@ -330,7 +336,8 @@ return view.extend({
 	},
 
 	/** 备用顺序：把某条线路放到第 n 位；序号留空 = 移出备用列表。
-	 * 两种意图都要真的下发，否则用户清空序号后列表纹丝不动。 */
+	 * 注意后端 setBackupOrder 拒绝空 order（主备模式至少保留一条备用线路），
+	 * 因此最后一条备用不能被直接清空，前端先拦截并给出明确引导。 */
 	reorder: function(wan, pos) {
 		var self = this;
 		var cur = (this.base.global.backup_order || []).slice();
@@ -344,22 +351,33 @@ return view.extend({
 				return;
 			}
 		}
+		if (!without.length) {
+			smartmwan.notify(E('p', [
+				'无法移出最后一条备用线路：主备模式至少保留一条备用线路；如需清空备用，请先切换到均衡模式。'
+			]), 'warning');
+			smartmwan.refresh(self, ROOT);
+			return;
+		}
 		call('setBackupOrder', { order: [] })({ order: without }).then(function(env) {
-			/* 回执 {change, changed, receipt}：changed=true 表示已写盘。 */
-			if (env && env.ok && env.data && (env.data.changed || env.data.saved)) {
+			var d = env && env.data;
+			var txFailed = d && (d.applied === false || (d.receipt && d.receipt.ok === false));
+			if (env && env.ok && d && (d.changed || d.saved) && !txFailed) {
 				smartmwan.notify(E('p', [
-					env.data.change || (without.length
-						? '备用顺序已更新：' + without.join(' → ')
-						: '备用列表已清空')
-				]), 'info');
+					d.change || '备用顺序已更新：' + without.join(' → ')
+				]), 'success');
 			}
-			else if (env && env.ok && env.data) {
+			else if (txFailed) {
+				smartmwan.notify(E('p', [
+					'备用顺序已写盘，但下发未成功：' + ((d.receipt && (d.receipt.error || d.receipt.summary)) || '事务未提交')
+				]), 'warning');
+			}
+			else if (env && env.ok && d) {
 				/* ok 但 changed=false：顺序与现状一致，如实说明。 */
-				smartmwan.notify(E('p', [ '顺序未变化（与当前一致）' ]), 'info');
+				smartmwan.notify(E('p', [ d.note || '顺序未变化（与当前一致）' ]), 'info');
 			}
 			else {
 				smartmwan.notify(E('p', [
-					'设置失败：' + errText(env && env.error)
+					'设置失败：' + ((env && env.error && env.error.message) || errText(env && env.error))
 				]), 'error');
 			}
 			smartmwan.refresh(self, ROOT);
@@ -380,12 +398,13 @@ return view.extend({
 				return;
 			}
 			var d = env.data || {};
-			if (d.switched)
-				smartmwan.notify(E('p', [ '已回切到主线路 ' + d.primary ]), 'info');
+			if (d.switched && !(d.receipt && d.receipt.ok === false))
+				smartmwan.notify(E('p', [ '已回切到主线路 ' + (d.primary || '') ]), 'success');
 			else
-				/* 没切也要说清楚为什么 —— 否则用户只看到按钮没反应。 */
+				/* 没切也要说清楚为什么 —— 优先给即时判据原因，再退回事务回执说明。 */
 				smartmwan.notify(E('p', [
-					'未回切：' + (d.reason || '主线路当前不可用作活动线路')
+					'未回切：' + (d.reason || (d.receipt && (d.receipt.error || d.receipt.summary)) ||
+						d.note || '主线路当前不可用作活动线路')
 				]), 'warning');
 			smartmwan.refresh(self, ROOT);
 		}).catch(function(e) {
@@ -409,13 +428,15 @@ return view.extend({
 			if (!ok)
 				return;
 			call('forceWan', { wan: '', confirm: true })({ wan: wan, confirm: true }).then(function(env) {
-				if (env && env.ok)
+				/* forceWan 返回 Receipt：检查事务本身是否成功。 */
+				if (env && env.ok && env.data && env.data.ok)
 					smartmwan.notify(E('p', [
-						'已提交强制切换（事务 ' + (env.data && env.data.id) + '）'
-					]), 'info');
+						'已提交强制切换（事务 ' + (env.data.id || '—') + '）'
+					]), 'success');
 				else
 					smartmwan.notify(E('p', [
-						'操作失败：' + ((env && env.error && env.error.message) || '未知错误')
+						'强制切换未生效：' + ((env && env.data && (env.data.error || env.data.summary)) ||
+							(env && env.error && env.error.message) || '未知错误')
 					]), 'error');
 				smartmwan.refresh(self, ROOT);
 			}).catch(function(e) {
@@ -427,11 +448,12 @@ return view.extend({
 	handleRelease: function() {
 		var self = this;
 		call('releaseForced')({}).then(function(env) {
-			if (env && env.ok)
-				smartmwan.notify(E('p', [ '已取消强制，回到自动决策' ]), 'info');
+			if (env && env.ok && env.data && env.data.ok)
+				smartmwan.notify(E('p', [ '已取消强制，回到自动决策' ]), 'success');
 			else
 				smartmwan.notify(E('p', [
-					'操作失败：' + ((env && env.error && env.error.message) || '未知错误')
+					'取消强制未成功：' + ((env && env.data && (env.data.error || env.data.summary)) ||
+						(env && env.error && env.error.message) || '未知错误')
 				]), 'error');
 			smartmwan.refresh(self, ROOT);
 		}).catch(function(e) {

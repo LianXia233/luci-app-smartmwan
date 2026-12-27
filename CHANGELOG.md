@@ -14,6 +14,29 @@
   本条与同日的 `0.7.0` 发版无关，不改变健康判定、动态均衡与 fail-fast 逻辑。
 * 升级后全仓复扫 59 个工作流/Action 文件：`node20` / `node16` / `node12` 引用残留为 0，所有 YAML 均可解析。
 
+## [0.7.1] — 2026-12-28
+
+### 修复（后端状态一致性与超时边界）
+
+* **`save` 不再暗触发内核下发**：`AppState` 拆分「内核生效配置 `cfg`」与「已保存配置 `saved_cfg`」；`save` 仅在 `save_lock` 内落盘并更新 `saved_cfg`，周期 `tick` 只读取生效配置，避免保存或自动负载均衡顺带把未「应用」的配置提交进内核；`getConfig` / `diff` 读取 `saved_cfg`。
+* **`apply` / `rollback` 以磁盘已保存配置为准**：由主循环 `Command::Apply` 串行加载磁盘候选配置、探测并提交事务，仅当回执 `ok` 才把生效配置切换为候选；失败或取消保持旧生效配置。
+* **强制/维护回执失败不残留**：`forceWan` / `releaseForced` / `failback` 收归主循环 `Command::Force` 执行，事务失败时还原之前的强制状态。
+* **RPC 超时后不再「迟到提交」**：RPC 接收端超时关闭后，主循环在探测后与写内核前检查 `caller_alive`（`oneshot` `is_closed()`）并取消下发；主循环 `select!` 改为 `biased`（关停 → 控制命令 → 周期 tick）。
+* **运行开销与关停边界**：流量采样移入 `spawn_blocking`；conntrack 全表扫描节流至 ≥5s 一次；`dns_loop` 域名解析改为 8 路 `JoinSet` 并发且随关停立即 `abort_all`；`exec` 超时子进程回收加 3s 上限；RPC accept 临时错误退避 200ms 继续监听而不退出监听循环。
+
+### 修复（LuCI 前端）
+
+* 均衡页「桶数 / 最小重排间隔」`onchange(v)` 误用未定义 `ev` 导致 `ReferenceError`；`Form.field` 的 `required` 参与空值校验；开关切换同步 `aria-checked`。
+* 游戏规则卡命中数改从运行时 `hitsByName` 读取（原先恒显 `命中 —`），`hits=null` 时单条显示 `—`。
+* 统一按事务回执判断成功：`lines` 维护、`failover` 的 `setPrimary`/`reorder`/`forceWan`/`releaseForced`、`config` 的 `apply`/`rollback` 在 `receipt.ok=false` 时提示失败原因而不再误报成功；清空最后一条备用线路前置拦截并引导切均衡模式。
+* 修复 Drawer「关闭」按钮在动作 `busy` 守卫内调用 `requestClose` 被拦截导致点了无反应的问题（新增 `ctl.closeViaGuard`）；配置编辑器保存成功后重置脏状态基线。
+
+### 优化（LuCI 视觉与响应式）
+
+* 线路卡与游戏规则卡改为等高网格，动作按钮贴底对齐；卡片细分隔线与 14dp 圆角；清理空 `<p>` 造成的底部空白缝。
+* 修复超长接口名/域名/列表项在份额条、桶胶囊、键值对、卡片标题中的断词与收缩，7 页在 390px 移动端零横向溢出；移动端按钮触控区 ≥44px 并补 KV 行距层次。
+* Toast 桌面移至左下、移动端移至顶部，避免遮挡右侧 Drawer 与底部 Sheet 的操作按钮（原右下常驻通知会拦截「关闭/保存」点击）；保持 `position: fixed` 零页面位移；样式缓存版本号 `SMW_ASSET_VER` 升至 5。
+
 ## [0.7.0] — 2026-11-12
 
 ### 变更

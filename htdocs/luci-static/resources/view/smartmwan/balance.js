@@ -100,7 +100,7 @@ return view.extend({
 					control: Form.number({
 						value: g.buckets, min: 2, max: 256, step: 2,
 						onchange: function(v) {
-							self.stage(function(d) { d.global.buckets = parseInt(ev.target.value, 10); });
+							self.stage(function(d) { d.global.buckets = parseInt(v, 10); });
 						}
 					}),
 					help: '桶越多分配越细，但规则数也随之增长；改动会重排全部新建连接。',
@@ -122,7 +122,7 @@ return view.extend({
 					control: Form.number({
 						value: g.rebalance_interval_ms, min: 0, max: 600000, step: 100,
 						onchange: function(v) {
-							self.stage(function(d) { d.global.rebalance_interval_ms = parseInt(ev.target.value, 10); });
+							self.stage(function(d) { d.global.rebalance_interval_ms = parseInt(v, 10); });
 						}
 					}),
 					help: '动态算法的重排节流：太小会让内核被反复重写。',
@@ -277,12 +277,15 @@ return view.extend({
 				return null;
 			}
 			var changes = (env.data && env.data.changes) || [];
-			smartmwan.notify(E('p', [
-				'已写盘（' + changes.length + ' 项变更）',
-				E('ul', {}, changes.map(function(c) {
-					return E('li', {}, [ c.path + '：' + c.old + ' → ' + c.new ]);
-				}))
-			]), 'success');
+			var listNode = changes.length
+				? E('div', { 'class': 'smw-change-list' }, [
+					E('div', { 'class': 'smw-muted' }, [ '已写盘（' + changes.length + ' 项变更）' ]),
+					E('ul', { 'class': 'smw-notes' }, changes.map(function(c) {
+						return E('li', {}, [ c.path + '：' + c.old + ' → ' + c.new ]);
+					}))
+				])
+				: E('span', {}, [ '已写盘（无字段差异）' ]);
+			smartmwan.notify(listNode, 'success');
 			self.draft = null;
 			self.base = cfg;
 			self.renderActions();
@@ -296,8 +299,8 @@ return view.extend({
 				var r = env.data || {};
 				smartmwan.notify(E('p', [
 					'事务 ' + (r.id || '—') + '：' +
-					(r.ok ? (r.changed ? '已提交' : '无变更（幂等复核通过）') : '未提交')
-				]), 'info');
+					(r.ok ? (r.changed ? '已提交' : '无变更（幂等复核通过）') : ('未提交' + (r.error ? '：' + r.error : (r.summary ? '（' + r.summary + '）' : ''))))
+				]), r.ok ? 'info' : 'warning');
 			} else {
 				smartmwan.notify(E('p', [
 					'应用失败：' + ((env.error && env.error.message) || '未知错误')
@@ -310,7 +313,7 @@ return view.extend({
 	},
 
 	errorBox: function(msg) {
-		return 'balance', E('div', { 'id': ROOT, 'class': 'smw-state smw-state-error' }, [
+		return E('div', { 'id': ROOT, 'class': 'smw-state smw-state-error' }, [
 			E('strong', {}, [ 'RPC 失败：' ]),
 			E('span', {}, [ msg || '无法读取均衡状态' ])
 		]);
